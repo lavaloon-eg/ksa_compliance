@@ -19,6 +19,8 @@ from ksa_compliance.translation import ft
 @frappe.whitelist(methods=['GET'])
 def get_feedback_settings():
     """Get feedback settings from ZATCA Feedback Settings"""
+    _check_workspace_permission()
+
     email_accounts = frappe.db.get_list('Email Account', fields=['email_id'], filters={'default_outgoing': 1}, limit=1)
     feedback_destination_site_url = (
         frappe.conf.get('feedback_destination_site_url', 'https://lavaloon.com/').rstrip('/') + '/'
@@ -45,6 +47,8 @@ def get_feedback_settings():
 def send_feedback_email(company: str, subject: str, description: str, attachments: str | None = None):
     """Send feedback email using the default email account"""
     try:
+        _check_workspace_permission()
+
         config = get_feedback_settings()
 
         email_content = f"""
@@ -124,3 +128,7 @@ def send_feedback_email(company: str, subject: str, description: str, attachment
         frappe.response['http_status_code'] = 500
         frappe.response['success'] = False
         return
+
+
+def _check_workspace_permission():
+    frappe.has_permission('Workspace', doc='ZATCA', throw=True)

@@ -25,6 +25,7 @@ from ksa_compliance.translation import ft
 def customer_query(
     doctype: str, txt: Optional[str], searchfield: str, start: int, page_len: int, filters: dict
 ) -> list:
+    frappe.has_permission(doctype, ptype='select', throw=True)
     search_text = f'%{txt}%'
     if filters.get('standard'):
         # For standard (B2B) customers, we want customers who either have a VAT registration number or another ID
