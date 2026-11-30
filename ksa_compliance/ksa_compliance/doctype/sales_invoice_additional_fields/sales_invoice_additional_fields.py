@@ -779,6 +779,7 @@ def is_b2b_customer(customer: Customer) -> bool:
 
 @frappe.whitelist()
 def get_zatca_integration_status(invoice_id: str, doctype: Literal['Sales Invoice', 'POS Invoice', 'Payment Entry']):
+    frappe.has_permission(doctype, doc=invoice_id, throw=True)
     integration_status = frappe.db.get_value(
         'Sales Invoice Additional Fields',
         {'sales_invoice': invoice_id, 'invoice_doctype': doctype, 'is_latest': 1},
