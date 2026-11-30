@@ -8,6 +8,10 @@ to a section with the version name.
 
 ## Unreleased Changes
 
+## 0.63.1
+
+* Tighten permission checks on various APIs
+
 ## 0.63.0
 
 Contributed by [Assem Bahnasy](https://github.com/AssemBahnasy)
