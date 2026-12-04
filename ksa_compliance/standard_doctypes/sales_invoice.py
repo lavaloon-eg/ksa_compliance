@@ -120,7 +120,15 @@ def _should_enable_zatca_for_invoice(invoice_id: str) -> bool:
 
 def prevent_cancellation_of_sales_invoice(self: SalesInvoice | POSInvoice, method) -> None:
     is_phase_2_enabled_for_company = ZATCABusinessSettings.is_enabled_for_company(self.company)
-    if is_phase_2_enabled_for_company:
+    if not is_phase_2_enabled_for_company:
+        return
+    # Same lookup as get_zatca_integration_status; only block invoices ZATCA has accepted.
+    status = frappe.db.get_value(
+        'Sales Invoice Additional Fields',
+        {'sales_invoice': self.name, 'invoice_doctype': self.doctype, 'is_latest': 1},
+        'integration_status',
+    )
+    if status in ('Accepted', 'Accepted with warnings', 'Duplicate'):
         frappe.throw(
             msg=_('You cannot cancel sales invoice according to ZATCA Regulations.'),
             title=_('This Action Is Not Allowed'),

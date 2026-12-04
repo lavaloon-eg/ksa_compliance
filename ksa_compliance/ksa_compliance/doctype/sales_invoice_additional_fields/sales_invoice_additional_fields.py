@@ -595,10 +595,13 @@ class SalesInvoiceAdditionalFields(Document):
             return 'data:image/png;base64,' + base64.b64encode(buffer.getvalue()).decode('utf-8')
 
     def before_cancel(self) -> None:
-        fthrow(
-            msg=_('You cannot cancel sales invoice according to ZATCA Regulations.'),
-            title=_('This Action Is Not Allowed'),
-        )
+        # Mirror Sales Invoice guard: only block records ZATCA has accepted; never-accepted
+        # (Rejected, NOT_REPORTED, empty/None, Ready For Batch, Resend, ...) may be cancelled.
+        if self.integration_status in ('Accepted', 'Accepted with warnings', 'Duplicate', 'CLEARED', 'REPORTED'):
+            fthrow(
+                msg=_('You cannot cancel sales invoice according to ZATCA Regulations.'),
+                title=_('This Action Is Not Allowed'),
+            )
 
     @staticmethod
     def validate_buyer_address(address: Address):

@@ -3,7 +3,7 @@
          xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
          xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
          xmlns:ext="urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2">
-    <cbc:ProfileID>reporting:1.0</cbc:ProfileID>
+    {% if invoice.invoice_type_transaction and invoice.invoice_type_transaction[:2] == '01' %}<cbc:ProfileID>clearance:1.0</cbc:ProfileID>{% else %}<cbc:ProfileID>reporting:1.0</cbc:ProfileID>{% endif %}
     <cbc:ID>{{ invoice.id | escape }}</cbc:ID>
     <cbc:UUID>{{ invoice.uuid }}</cbc:UUID>
     <cbc:IssueDate>{{ invoice.issue_date }}</cbc:IssueDate>
