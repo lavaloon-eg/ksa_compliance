@@ -29,6 +29,9 @@ async function set_zatca_discount_reason(frm) {
 }
 
 async function set_zatca_integration_status(frm) {
+    // Unsaved documents have a temporary name and no ZATCA record yet
+    if (frm.is_new()) return
+
     const res = await frappe.call({
         method: "ksa_compliance.ksa_compliance.doctype.sales_invoice_additional_fields.sales_invoice_additional_fields.get_zatca_integration_status",
         args: {
