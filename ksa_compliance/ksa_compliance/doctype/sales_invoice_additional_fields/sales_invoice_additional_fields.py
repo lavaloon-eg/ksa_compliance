@@ -778,10 +778,13 @@ def is_b2b_customer(customer: Customer) -> bool:
 
 
 @frappe.whitelist()
-def get_zatca_integration_status(invoice_id: str, doctype: Literal['Sales Invoice', 'POS Invoice', 'Payment Entry']):
+def get_zatca_integration_status(
+    invoice_id: Optional[str] = None,
+    doctype: Optional[Literal['Sales Invoice', 'POS Invoice', 'Payment Entry']] = None,
+):
     # Unsaved documents (e.g. 'new-sales-invoice-xyz') don't exist in the DB yet; checking permission on them
-    # raises DoesNotExistError (404), so report no status instead
-    if not invoice_id or not frappe.db.exists(doctype, invoice_id):
+    # raises DoesNotExistError (404), so report no status instead. Calls without arguments get no status either.
+    if not invoice_id or not doctype or not frappe.db.exists(doctype, invoice_id):
         frappe.response['integration_status'] = ''
         return
 
