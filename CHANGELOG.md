@@ -8,6 +8,11 @@ to a section with the version name.
 
 ## Unreleased Changes
 
+## 0.63.2
+
+Contributed by [Sammish](https://github.com/sammishts)
+* Fix 'not found' error when creating a new sales invoice
+
 ## 0.63.1
 
 * Tighten permission checks on various APIs
