@@ -2,8 +2,10 @@
 # For license information, please see license.txt
 import base64
 import os
-from typing import Optional, NoReturn, Union, cast, Literal
+from typing import Optional, NoReturn, cast, Literal
 
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
+from cryptography.x509 import load_pem_x509_certificate
 from pypika.functions import Count
 
 # import frappe
@@ -24,7 +26,9 @@ from result import is_err
 import ksa_compliance.zatca_api as api
 import ksa_compliance.zatca_cli as cli
 import ksa_compliance.zatca_files
+from ksa_compliance.zatca_files import rebase_zatca_tool_path
 from frappe.utils import get_url, get_url_to_list
+from frappe.utils.password import remove_encrypted_password, set_encrypted_password
 from ksa_compliance import logger
 from ksa_compliance.invoice import InvoiceMode
 from ksa_compliance.throw import fthrow
@@ -71,6 +75,7 @@ class ZATCABusinessSettings(Document):
         override_cli_download_url: DF.Data | None
         override_jre_download_url: DF.Data | None
         postal_code: DF.Data | None
+        is_moving_sites: DF.Check
         private_key: DF.Password | None
         production_request_id: DF.Data | None
         production_secret: DF.Password | None
@@ -154,71 +159,51 @@ class ZATCABusinessSettings(Document):
 
     @property
     def cert_path(self) -> str:
-        return self._ensure_file(
-            ksa_compliance.zatca_files.get_cert_path(self.file_prefix),
-            self._certificate_pem(self.production_security_token),
-        )
+        return ksa_compliance.zatca_files.get_cert_path(self.file_prefix)
 
     @property
     def compliance_cert_path(self) -> str:
-        return self._ensure_file(
-            ksa_compliance.zatca_files.get_compliance_cert_path(self.file_prefix),
-            self._certificate_pem(self.security_token),
-        )
+        return ksa_compliance.zatca_files.get_compliance_cert_path(self.file_prefix)
 
     @property
     def private_key_path(self) -> str:
         if self.is_sandbox_server:
             return self._sandbox_private_key_path
 
-        return self._ensure_file(
-            ksa_compliance.zatca_files.get_private_key_path(self.file_prefix),
-            self.get_password('private_key', raise_exception=False),
-        )
+        return ksa_compliance.zatca_files.get_private_key_path(self.file_prefix)
 
-    @staticmethod
-    def _certificate_pem(security_token: Optional[str]) -> Optional[bytes]:
-        """Builds the PEM certificate from the (base64 encoded) security token ZATCA returned, if there is one"""
-        if not security_token:
-            return None
+    def prepare_site_move(self) -> None:
+        """Temporarily keeps the private key (encrypted) in the database, which unlike the key file is in backups"""
+        with open(self.private_key_path) as key_file:
+            set_encrypted_password(self.doctype, self.name, key_file.read(), 'private_key')
+        self.db_set('is_moving_sites', 1)
 
-        return b'-----BEGIN CERTIFICATE-----\n' + base64.b64decode(security_token) + b'\n-----END CERTIFICATE-----'
+    def finish_site_move(self) -> None:
+        """Recreates the missing key and certificate files from the database, then removes the key from it"""
+        key = self.get_password('private_key')
+        files = {self.compliance_cert_path: self.security_token, self.cert_path: self.production_security_token}
+        files = {
+            path: b'-----BEGIN CERTIFICATE-----\n' + base64.b64decode(token) + b'\n-----END CERTIFICATE-----'
+            for path, token in files.items()
+            if token
+        }
+        public_key = lambda k: k.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)  # noqa: E731
+        if public_key(load_pem_private_key(key.encode(), None)) != public_key(
+            load_pem_x509_certificate(list(files.values())[-1])
+        ):
+            fthrow(_('The stored private key does not match the certificate. It was left in the database.'))
 
-    @staticmethod
-    def _ensure_file(path: str, content: Union[str, bytes, None]) -> str:
-        """
-        Returns [path], first recreating the file from [content] if it's missing.
+        for path, content in {self.private_key_path: key.encode(), **files}.items():
+            if not os.path.exists(path):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), 'wb') as f:
+                    f.write(content)
 
-        The CLI needs these files on disk, but they live under the site directory, which isn't part of site backups.
-        Whatever we can derive from the database is restored lazily so a site moved to another bench keeps working
-        without re-onboarding.
-        """
-        if content and not os.path.isfile(path):
-            logger.info(f'Restoring missing ZATCA file {path}')
-            ksa_compliance.zatca_files.write_private_file(path, content)
-        return path
-
-    def rebase_automatic_tool_paths(self) -> dict[str, str]:
-        """
-        Points the CLI and Java paths of an automatic setup at this site's tools directory, returning the fields that
-        changed. Automatic setup saves absolute paths, which are stale once the site is moved to another bench.
-        """
-        if self.cli_setup != 'Automatic':
-            return {}
-
-        changes = {}
-        for fieldname in ('zatca_cli_path', 'java_home'):
-            current = self.get(fieldname)
-            rebased = ksa_compliance.zatca_files.rebase_zatca_tool_path(current) if current else current
-            if rebased != current:
-                changes[fieldname] = rebased
-        return changes
-
-    def restore_missing_files(self) -> None:
-        """Recreates any certificate or private key files missing from disk (e.g. after a site transfer)"""
-        self.cert_path, self.compliance_cert_path  # noqa: B018 - properties restore their file as a side effect
-        if not self.is_sandbox_server:
-            self.private_key_path  # noqa: B018
+        changes = {'is_moving_sites': 0}
+        if self.cli_setup == 'Automatic':  # Automatic setup saves absolute paths, stale on another bench
+            changes |= {f: rebase_zatca_tool_path(self.get(f)) for f in ('zatca_cli_path', 'java_home') if self.get(f)}
+        self.db_set(changes, update_modified=False)
+        remove_encrypted_password(self.doctype, self.name, 'private_key')
 
     @property
     def is_sandbox_server(self) -> bool:
@@ -272,16 +257,15 @@ class ZATCABusinessSettings(Document):
             fthrow(compliance_result.err_value, title=_('Compliance API Error'))
 
         self.csr = csr_result.csr
-        with open(csr_result.private_key_path, 'rt') as key_file:
-            self.private_key = key_file.read()
         self.security_token = compliance_result.ok_value.security_token
         self.secret = compliance_result.ok_value.secret
         self.compliance_request_id = compliance_result.ok_value.request_id
         self.save()
 
-        ksa_compliance.zatca_files.write_private_file(
-            self.compliance_cert_path, self._certificate_pem(compliance_result.ok_value.security_token)
-        )
+        with open(self.compliance_cert_path, 'wb+') as cert:
+            cert.write(b'-----BEGIN CERTIFICATE-----\n')
+            cert.write(base64.b64decode(compliance_result.ok_value.security_token))
+            cert.write(b'\n-----END CERTIFICATE-----')
 
         frappe.msgprint(_('Onboarding completed successfully'), title=_('Success'))
 
@@ -305,9 +289,10 @@ class ZATCABusinessSettings(Document):
         self.production_secret = csid_result.ok_value.secret
         self.save()
 
-        ksa_compliance.zatca_files.write_private_file(
-            self.cert_path, self._certificate_pem(csid_result.ok_value.security_token)
-        )
+        with open(self.cert_path, 'wb+') as cert:
+            cert.write(b'-----BEGIN CERTIFICATE-----\n')
+            cert.write(base64.b64decode(csid_result.ok_value.security_token))
+            cert.write(b'\n-----END CERTIFICATE-----')
 
         frappe.msgprint(_('Production CSID generated successfully'), title=_('Success'))
 
@@ -565,3 +550,12 @@ def revoke_business_settings(settings_id: str, company: str):
     frappe.db.set_value('ZATCA Business Settings', settings_id, 'status', 'Revoked')
 
     frappe.msgprint(ft('CSID and Business Settings is now revoked.'), ft('Successfully Revoked'))
+
+
+@frappe.whitelist()
+def set_site_move(names: str, start: bool) -> None:
+    frappe.only_for('System Manager')
+
+    for name in frappe.parse_json(names):
+        settings = cast(ZATCABusinessSettings, frappe.get_doc('ZATCA Business Settings', name))
+        settings.prepare_site_move() if frappe.parse_json(start) else settings.finish_site_move()

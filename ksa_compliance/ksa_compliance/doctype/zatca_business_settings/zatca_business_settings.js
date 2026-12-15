@@ -13,6 +13,12 @@ frappe.ui.form.on("ZATCA Business Settings", {
             add_create_business_settings_button(frm)
         }
 
+        if (!frm.is_new() && frm.doc.security_token) {
+            const moving = frm.doc.is_moving_sites;
+            frm.add_custom_button(moving ? __("Finish Site Move") : __("Prepare for Site Move"), () =>
+                ksa_compliance.set_site_move([frm.doc.name], !moving, () => frm.reload_doc()), __("Actions"));
+        }
+
         frm.add_custom_button(__("Submit Feedback"), () => {
             ksa_compliance.feedback_dialog.show_feedback_dialog(__("Submit Feedback"), frm.doc.company);
         });

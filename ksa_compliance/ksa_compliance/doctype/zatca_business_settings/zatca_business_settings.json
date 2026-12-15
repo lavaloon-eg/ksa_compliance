@@ -63,6 +63,7 @@
   "create_csr",
   "csr",
   "private_key",
+  "is_moving_sites",
   "compliance_request_id",
   "security_token",
   "secret",
@@ -268,11 +269,19 @@
    "read_only": 1
   },
   {
-   "description": "Generated during onboarding and stored encrypted, so ZATCA files can be restored when the site is moved to another bench.",
+   "description": "Kept here only while a site move is in progress.",
    "fieldname": "private_key",
    "fieldtype": "Password",
    "hidden": 1,
    "label": "Private Key",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "is_moving_sites",
+   "fieldtype": "Check",
+   "label": "Site Move In Progress",
    "no_copy": 1,
    "read_only": 1
   },
