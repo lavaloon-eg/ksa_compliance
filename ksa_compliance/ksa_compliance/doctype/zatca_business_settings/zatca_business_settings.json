@@ -62,6 +62,8 @@
   "onboarding_section",
   "create_csr",
   "csr",
+  "private_key",
+  "is_moving_sites",
   "compliance_request_id",
   "security_token",
   "secret",
@@ -263,6 +265,23 @@
    "fieldname": "csr",
    "fieldtype": "Small Text",
    "label": "CSR",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "description": "Kept here only while a site move is in progress.",
+   "fieldname": "private_key",
+   "fieldtype": "Password",
+   "hidden": 1,
+   "label": "Private Key",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "is_moving_sites",
+   "fieldtype": "Check",
+   "label": "Site Move In Progress",
    "no_copy": 1,
    "read_only": 1
   },
