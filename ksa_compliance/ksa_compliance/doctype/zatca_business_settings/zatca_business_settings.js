@@ -13,7 +13,7 @@ frappe.ui.form.on("ZATCA Business Settings", {
             add_create_business_settings_button(frm)
         }
 
-        if (!frm.is_new() && frm.doc.security_token) {
+        if (!frm.is_new() && frm.doc.security_token && frm.doc.fatoora_server !== "Sandbox") {
             const moving = frm.doc.is_moving_sites;
             frm.add_custom_button(moving ? __("Finish Site Move") : __("Prepare for Site Move"), () =>
                 ksa_compliance.set_site_move([frm.doc.name], !moving, () => frm.reload_doc()), __("Actions"));

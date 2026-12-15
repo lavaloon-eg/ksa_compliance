@@ -1,4 +1,5 @@
 import os
+import tempfile
 
 import frappe
 
@@ -53,3 +54,26 @@ def get_compliance_cert_path(file_prefix: str) -> str:
 
 def get_private_key_path(file_prefix) -> str:
     return get_zatca_file_path(f'{file_prefix}.privkey')
+
+
+def write_private_file(path: str, content: bytes) -> bool:
+    """
+    Creates [path] with [content], readable only by the current user, unless it already exists. Returns whether it
+    was created.
+
+    ZATCA files include private keys, so they're never created world-readable. The content goes to a temporary file
+    first and is then hard-linked into place, which is atomic and fails if [path] exists. So an existing file is never
+    overwritten, and a crash can't leave a truncated key or certificate that a later [os.path.isfile] would trust.
+    """
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(dir=directory)  # mkstemp creates the file with 0600 permissions
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(content)
+        os.link(temp_path, path)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        os.unlink(temp_path)

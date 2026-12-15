@@ -4,7 +4,12 @@ import base64
 import os
 from typing import Optional, NoReturn, cast, Literal
 
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_der_private_key,
+    load_pem_private_key,
+)
 from cryptography.x509 import load_pem_x509_certificate
 from pypika.functions import Count
 
@@ -27,7 +32,7 @@ import ksa_compliance.zatca_api as api
 import ksa_compliance.zatca_cli as cli
 import ksa_compliance.zatca_files
 from ksa_compliance.zatca_files import rebase_zatca_tool_path
-from frappe.utils import get_url, get_url_to_list
+from frappe.utils import cint, get_url, get_url_to_list
 from frappe.utils.password import remove_encrypted_password, set_encrypted_password
 from ksa_compliance import logger
 from ksa_compliance.invoice import InvoiceMode
@@ -173,37 +178,77 @@ class ZATCABusinessSettings(Document):
         return ksa_compliance.zatca_files.get_private_key_path(self.file_prefix)
 
     def prepare_site_move(self) -> None:
-        """Temporarily keeps the private key (encrypted) in the database, which unlike the key file is in backups"""
+        """
+        Stores the private key, encrypted, in the database so it travels with a site backup, which doesn't include the
+        key file. [finish_site_move] removes it again once the files are back on the new bench.
+        """
+        self._check_site_move_supported()
+        if not os.path.isfile(self.private_key_path):
+            fthrow(_('The private key file of {0} does not exist, so there is nothing to move.').format(self.name))
+
         with open(self.private_key_path) as key_file:
             set_encrypted_password(self.doctype, self.name, key_file.read(), 'private_key')
-        self.db_set('is_moving_sites', 1)
+        self.db_set('is_moving_sites', 1, update_modified=False)
+        logger.info(f'Prepared {self.name} for a site move')
+        frappe.msgprint(
+            _(
+                'The private key is now stored encrypted in the database. Back up the site and restore it on the new '
+                'bench with the same encryption_key, then run Finish Site Move there. Delete the backup afterwards, '
+                'because it contains the private key.'
+            ),
+            title=_('Ready for Site Move'),
+        )
 
     def finish_site_move(self) -> None:
-        """Recreates the missing key and certificate files from the database, then removes the key from it"""
-        key = self.get_password('private_key')
-        files = {self.compliance_cert_path: self.security_token, self.cert_path: self.production_security_token}
-        files = {
-            path: b'-----BEGIN CERTIFICATE-----\n' + base64.b64decode(token) + b'\n-----END CERTIFICATE-----'
-            for path, token in files.items()
+        """
+        Recreates the key and certificate files that a site backup doesn't include, then removes the key from the
+        database. A key that doesn't match the certificates is left in the database and nothing is written. Existing
+        files are never overwritten.
+        """
+        self._check_site_move_supported()
+        if not self.is_moving_sites:
+            fthrow(
+                _('No site move is in progress for {0}. Run Prepare for Site Move on the old site first.').format(
+                    self.name
+                )
+            )
+
+        certificates = {
+            path: _certificate_pem(token)
+            for path, token in (
+                (self.compliance_cert_path, self.security_token),
+                (self.cert_path, self.production_security_token),
+            )
             if token
         }
-        public_key = lambda k: k.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)  # noqa: E731
-        if public_key(load_pem_private_key(key.encode(), None)) != public_key(
-            load_pem_x509_certificate(list(files.values())[-1])
-        ):
-            fthrow(_('The stored private key does not match the certificate. It was left in the database.'))
+        key = self.get_password('private_key')
+        try:
+            key_id = _public_key_der(_load_private_key(key))
+        except ValueError:
+            fthrow(_('The stored private key is not valid. It was left in the database.'))
+        if any(_public_key_der(load_pem_x509_certificate(pem)) != key_id for pem in certificates.values()):
+            fthrow(_('The stored private key does not match the certificates. It was left in the database.'))
 
-        for path, content in {self.private_key_path: key.encode(), **files}.items():
-            if not os.path.exists(path):
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), 'wb') as f:
-                    f.write(content)
+        for path, content in {self.private_key_path: key.encode(), **certificates}.items():
+            if not ksa_compliance.zatca_files.write_private_file(path, content):
+                logger.info(f'Keeping existing file {path}')
 
-        changes = {'is_moving_sites': 0}
-        if self.cli_setup == 'Automatic':  # Automatic setup saves absolute paths, stale on another bench
-            changes |= {f: rebase_zatca_tool_path(self.get(f)) for f in ('zatca_cli_path', 'java_home') if self.get(f)}
+        changes: dict[str, int | str] = {'is_moving_sites': 0}
+        if self.cli_setup == 'Automatic':
+            # Automatic setup saves absolute paths, which are stale on another bench
+            for fieldname in ('zatca_cli_path', 'java_home'):
+                if path := self.get(fieldname):
+                    changes[fieldname] = rebase_zatca_tool_path(path)
         self.db_set(changes, update_modified=False)
         remove_encrypted_password(self.doctype, self.name, 'private_key')
+        logger.info(f'Finished the site move of {self.name}')
+        frappe.msgprint(_('The ZATCA files of {0} were restored.').format(self.name), title=_('Site Move Finished'))
+
+    def _check_site_move_supported(self) -> None:
+        if self.is_sandbox_server:
+            fthrow(_('{0} uses the Sandbox server, which has no private key of its own to move.').format(self.name))
+        if not self.security_token:
+            fthrow(_('{0} has not been onboarded, so there is nothing to move.').format(self.name))
 
     @property
     def is_sandbox_server(self) -> bool:
@@ -552,10 +597,36 @@ def revoke_business_settings(settings_id: str, company: str):
     frappe.msgprint(ft('CSID and Business Settings is now revoked.'), ft('Successfully Revoked'))
 
 
-@frappe.whitelist()
+def _certificate_pem(security_token: str) -> bytes:
+    """Builds the PEM certificate from the (base64 encoded) security token ZATCA returned"""
+    return b'-----BEGIN CERTIFICATE-----\n' + base64.b64decode(security_token) + b'\n-----END CERTIFICATE-----'
+
+
+def _load_private_key(key: str):
+    """Loads a private key. The ZATCA CLI writes it as bare base64 DER, without the PEM header lines"""
+    try:
+        return load_pem_private_key(key.encode(), None)
+    except ValueError:
+        return load_der_private_key(base64.b64decode(key), None)
+
+
+def _public_key_der(key_or_certificate) -> bytes:
+    """Returns the public key of a private key or certificate, so that the two can be compared"""
+    return key_or_certificate.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+
+
+@frappe.whitelist(methods=['POST'])
 def set_site_move(names: str, start: bool) -> None:
+    """Prepares ([start] is true) or finishes moving the named ZATCA Business Settings to another bench"""
     frappe.only_for('System Manager')
 
-    for name in frappe.parse_json(names):
+    settings_names = frappe.parse_json(names)
+    if not settings_names:
+        fthrow(_('Select at least one ZATCA Business Settings.'))
+
+    for name in settings_names:
         settings = cast(ZATCABusinessSettings, frappe.get_doc('ZATCA Business Settings', name))
-        settings.prepare_site_move() if frappe.parse_json(start) else settings.finish_site_move()
+        if cint(start):  # Over HTTP this can arrive as the string '0', which is truthy
+            settings.prepare_site_move()
+        else:
+            settings.finish_site_move()
