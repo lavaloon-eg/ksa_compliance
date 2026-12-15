@@ -1,6 +1,4 @@
 import os
-import tempfile
-from typing import Union
 
 import frappe
 
@@ -55,23 +53,3 @@ def get_compliance_cert_path(file_prefix: str) -> str:
 
 def get_private_key_path(file_prefix) -> str:
     return get_zatca_file_path(f'{file_prefix}.privkey')
-
-
-def write_private_file(path: str, content: Union[str, bytes]) -> None:
-    """
-    Atomically writes [content] to [path] (creating parent directories), readable only by the current user.
-
-    ZATCA files include private keys, so they're never created world-readable. Writing to a temp file first means a
-    crash can't leave a half-written certificate or key behind, which [os.path.isfile] checks would treat as valid.
-    """
-    directory = os.path.dirname(path)
-    os.makedirs(directory, exist_ok=True)
-    data = content.encode('utf-8') if isinstance(content, str) else content
-    fd, temp_path = tempfile.mkstemp(dir=directory)  # mkstemp creates the file with 0600 permissions
-    try:
-        with os.fdopen(fd, 'wb') as f:
-            f.write(data)
-        os.replace(temp_path, path)
-    except BaseException:
-        os.unlink(temp_path)
-        raise
