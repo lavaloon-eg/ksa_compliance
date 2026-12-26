@@ -80,7 +80,7 @@ def get_zatca_integration_details_data(filters):
                 AND inv.posting_date BETWEEN %(from_date)s AND DATE_ADD(%(to_date)s, INTERVAL 1 DAY)
                 AND zi.is_latest = 1
                 AND (
-                (%(integration_status_filter)s = 'All' AND zi.integration_status IN ('All', 'Ready For Batch', 'Resend', 'Accepted with warnings', 'Accepted', 'Rejected', 'Clearance switched off'))
+                (%(integration_status_filter)s = 'All' AND zi.integration_status IN ('All', 'Ready For Batch', 'Resend', 'Accepted with warnings', 'Accepted', 'Rejected', 'Clearance switched off', 'Duplicate'))
                 ) OR
                 (
                 (%(integration_status_filter)s != 'All' AND zi.integration_status = %(integration_status_filter)s)
