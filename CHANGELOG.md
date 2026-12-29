@@ -8,6 +8,15 @@ to a section with the version name.
 
 ## Unreleased Changes
 
+## 0.64.0
+
+Contributed by [Ateeq Raheman](https://github.com/Ateeq-Raheman)
+* Add **Prepare for Site Move** and **Finish Site Move** to ZATCA Business Settings, so a site can be moved to another
+  bench without onboarding again
+
+Contributed by [Ahmed Sharaf](https://github.com/ahmed-sharafeldin)
+* Include Duplicate status in ZATCA Integration Details report
+
 ## 0.63.2
 
 Contributed by [Sammish](https://github.com/sammishts)
