@@ -8,7 +8,6 @@ from cryptography.hazmat.primitives.serialization import (
     Encoding,
     PublicFormat,
     load_der_private_key,
-    load_pem_private_key,
 )
 from cryptography.x509 import load_pem_x509_certificate
 from pypika.functions import Count
@@ -32,7 +31,7 @@ import ksa_compliance.zatca_api as api
 import ksa_compliance.zatca_cli as cli
 import ksa_compliance.zatca_files
 from ksa_compliance.zatca_files import rebase_zatca_tool_path
-from frappe.utils import cint, get_url, get_url_to_list
+from frappe.utils import get_url, get_url_to_list
 from frappe.utils.password import remove_encrypted_password, set_encrypted_password
 from ksa_compliance import logger
 from ksa_compliance.invoice import InvoiceMode
@@ -186,18 +185,12 @@ class ZATCABusinessSettings(Document):
         if not os.path.isfile(self.private_key_path):
             fthrow(_('The private key file of {0} does not exist, so there is nothing to move.').format(self.name))
 
+        # The path is built from the sanitized settings name, never from user input
+        # nosemgrep: frappe-semgrep-rules.rules.security.frappe-security-file-traversal
         with open(self.private_key_path) as key_file:
             set_encrypted_password(self.doctype, self.name, key_file.read(), 'private_key')
         self.db_set('is_moving_sites', 1, update_modified=False)
         logger.info(f'Prepared {self.name} for a site move')
-        frappe.msgprint(
-            _(
-                'The private key is now stored encrypted in the database. Back up the site and restore it on the new '
-                'bench with the same encryption_key, then run Finish Site Move there. Delete the backup afterwards, '
-                'because it contains the private key.'
-            ),
-            title=_('Ready for Site Move'),
-        )
 
     def finish_site_move(self) -> None:
         """
@@ -225,9 +218,14 @@ class ZATCABusinessSettings(Document):
         try:
             key_id = _public_key_der(_load_private_key(key))
         except ValueError:
-            fthrow(_('The stored private key is not valid. It was left in the database.'))
-        if any(_public_key_der(load_pem_x509_certificate(pem)) != key_id for pem in certificates.values()):
-            fthrow(_('The stored private key does not match the certificates. It was left in the database.'))
+            fthrow(_('The stored private key of {0} is not valid. It was left in the database.').format(self.name))
+        for path, pem in certificates.items():
+            if _public_key_der(load_pem_x509_certificate(pem)) != key_id:
+                fthrow(
+                    _(
+                        'The stored private key of {0} does not match the certificate {1}. It was left in the database.'
+                    ).format(self.name, os.path.basename(path))
+                )
 
         for path, content in {self.private_key_path: key.encode(), **certificates}.items():
             if not ksa_compliance.zatca_files.write_private_file(path, content):
@@ -242,7 +240,6 @@ class ZATCABusinessSettings(Document):
         self.db_set(changes, update_modified=False)
         remove_encrypted_password(self.doctype, self.name, 'private_key')
         logger.info(f'Finished the site move of {self.name}')
-        frappe.msgprint(_('The ZATCA files of {0} were restored.').format(self.name), title=_('Site Move Finished'))
 
     def _check_site_move_supported(self) -> None:
         if self.is_sandbox_server:
@@ -604,10 +601,7 @@ def _certificate_pem(security_token: str) -> bytes:
 
 def _load_private_key(key: str):
     """Loads a private key. The ZATCA CLI writes it as bare base64 DER, without the PEM header lines"""
-    try:
-        return load_pem_private_key(key.encode(), None)
-    except ValueError:
-        return load_der_private_key(base64.b64decode(key), None)
+    return load_der_private_key(base64.b64decode(key), None)
 
 
 def _public_key_der(key_or_certificate) -> bytes:
@@ -626,7 +620,19 @@ def set_site_move(names: str, start: bool) -> None:
 
     for name in settings_names:
         settings = cast(ZATCABusinessSettings, frappe.get_doc('ZATCA Business Settings', name))
-        if cint(start):  # Over HTTP this can arrive as the string '0', which is truthy
+        if start:
             settings.prepare_site_move()
         else:
             settings.finish_site_move()
+
+    # Shown only here: a failure part way through a batch rolls back the records before it
+    if start:
+        message = _(
+            'The private keys of {0} are now stored encrypted in the database. Back up the site and restore it on '
+            'the new bench with the same encryption_key, then run Finish Site Move there. Delete the backup '
+            'afterwards, because it contains the private keys.'
+        )
+        title = _('Ready for Site Move')
+    else:
+        message, title = _('The ZATCA files of {0} were restored.'), _('Site Move Finished')
+    frappe.msgprint(message.format(', '.join(settings_names)), title=title)

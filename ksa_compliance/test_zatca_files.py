@@ -32,10 +32,6 @@ def _cli_key(key: ec.EllipticCurvePrivateKey) -> str:
     return base64.b64encode(key.private_bytes(Encoding.DER, PrivateFormat.PKCS8, NoEncryption())).decode()
 
 
-def _pem_key(key: ec.EllipticCurvePrivateKey) -> str:
-    return key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
-
-
 def _security_token(key: ec.EllipticCurvePrivateKey) -> str:
     """Builds a security token for a certificate of [key]: ZATCA returns the base64 certificate, base64 encoded again"""
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'test')])
@@ -94,6 +90,7 @@ class TestSiteMove(FrappeTestCase):
         site_path = patch('frappe.get_site_path', side_effect=lambda *parts: os.path.join(directory, *parts))
         site_path.start()
         self.addCleanup(site_path.stop)
+
         # The document is never inserted, so keep what would be saved on the instance instead
         def fake_db_set(doc, fieldname, value=None, **_):
             doc.update(fieldname if isinstance(fieldname, dict) else {fieldname: value})
@@ -143,16 +140,6 @@ class TestSiteMove(FrappeTestCase):
         self.assertFalse(self.settings.is_moving_sites)
         self.assertIsNone(self.settings.get_password('private_key', raise_exception=False))
 
-    def test_move_accepts_a_pem_private_key(self):
-        settings = self._create_settings(_pem_key(self.key), _security_token(self.key))
-
-        settings.prepare_site_move()
-        self._remove_zatca_files()
-        settings.finish_site_move()
-
-        self.assertTrue(os.path.isfile(settings.private_key_path))
-        self.assertFalse(settings.is_moving_sites)
-
     def test_finish_refuses_a_key_that_does_not_match_the_certificates(self):
         self.settings.prepare_site_move()
         self._remove_zatca_files()
@@ -161,7 +148,9 @@ class TestSiteMove(FrappeTestCase):
             self.settings.doctype, self.settings.name, other_key, 'private_key'
         )
 
-        with self.assertRaisesRegex(frappe.ValidationError, 'does not match'):
+        with self.assertRaisesRegex(
+            frappe.ValidationError, f'{self.settings.name} does not match the certificate .*-compliance.pem'
+        ):
             self.settings.finish_site_move()
 
         self.assertEqual(other_key, self.settings.get_password('private_key'), 'the key must be left in the database')
@@ -231,10 +220,10 @@ class TestSiteMove(FrappeTestCase):
 
 
 class TestSetSiteMove(FrappeTestCase):
-    def test_start_flag_is_read_the_way_http_sends_it(self):
-        # Over HTTP the flag arrives as a string, and the string '0' is truthy
+    def test_start_flag_picks_the_action(self):
+        # The browser sends booleans as strings, which Frappe converts using the type hint
         prepare, finish = 'prepare_site_move', 'finish_site_move'
-        for start, method in (('1', prepare), ('0', finish), (1, prepare), (0, finish)):
+        for start, method in ((True, prepare), ('true', prepare), (False, finish), ('false', finish), ('0', finish)):
             with self.subTest(start=start), patch('frappe.get_doc') as get_doc:
                 settings = get_doc.return_value = MagicMock()
 
@@ -242,6 +231,24 @@ class TestSetSiteMove(FrappeTestCase):
 
                 get_doc.assert_called_once_with('ZATCA Business Settings', 'Settings A')
                 getattr(settings, method).assert_called_once_with()
+
+    def test_reports_all_records_in_one_message(self):
+        frappe.clear_messages()
+        with patch('frappe.get_doc'):
+            set_site_move('["Settings A", "Settings B"]', True)
+
+        messages = frappe.get_message_log()
+        self.assertEqual(1, len(messages))
+        self.assertIn('Settings A, Settings B', messages[0]['message'])
+
+    def test_reports_no_success_when_a_later_record_fails(self):
+        frappe.clear_messages()
+        failing = MagicMock()
+        failing.prepare_site_move.side_effect = frappe.ValidationError
+        with patch('frappe.get_doc', side_effect=[MagicMock(), failing]), self.assertRaises(frappe.ValidationError):
+            set_site_move('["Settings A", "Settings B"]', True)
+
+        self.assertEqual([], frappe.get_message_log())
 
     def test_requires_a_selection(self):
         with self.assertRaisesRegex(frappe.ValidationError, 'Select at least one'):

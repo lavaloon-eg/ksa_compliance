@@ -8,6 +8,9 @@ to a section with the version name.
 
 ## Unreleased Changes
 
+* Add **Prepare for Site Move** and **Finish Site Move** to ZATCA Business Settings, so a site can be moved to another
+  bench without onboarding again
+
 ## 0.63.2
 
 Contributed by [Sammish](https://github.com/sammishts)
