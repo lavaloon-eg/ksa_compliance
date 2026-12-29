@@ -4,6 +4,12 @@ import base64
 import os
 from typing import Optional, NoReturn, cast, Literal
 
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_der_private_key,
+)
+from cryptography.x509 import load_pem_x509_certificate
 from pypika.functions import Count
 
 # import frappe
@@ -24,7 +30,9 @@ from result import is_err
 import ksa_compliance.zatca_api as api
 import ksa_compliance.zatca_cli as cli
 import ksa_compliance.zatca_files
+from ksa_compliance.zatca_files import rebase_zatca_tool_path
 from frappe.utils import get_url, get_url_to_list
+from frappe.utils.password import remove_encrypted_password, set_encrypted_password
 from ksa_compliance import logger
 from ksa_compliance.invoice import InvoiceMode
 from ksa_compliance.throw import fthrow
@@ -71,6 +79,8 @@ class ZATCABusinessSettings(Document):
         override_cli_download_url: DF.Data | None
         override_jre_download_url: DF.Data | None
         postal_code: DF.Data | None
+        is_moving_sites: DF.Check
+        private_key: DF.Password | None
         production_request_id: DF.Data | None
         production_secret: DF.Password | None
         production_security_token: DF.SmallText | None
@@ -165,6 +175,77 @@ class ZATCABusinessSettings(Document):
             return self._sandbox_private_key_path
 
         return ksa_compliance.zatca_files.get_private_key_path(self.file_prefix)
+
+    def prepare_site_move(self) -> None:
+        """
+        Stores the private key, encrypted, in the database so it travels with a site backup, which doesn't include the
+        key file. [finish_site_move] removes it again once the files are back on the new bench.
+        """
+        self._check_site_move_supported()
+        if not os.path.isfile(self.private_key_path):
+            fthrow(_('The private key file of {0} does not exist, so there is nothing to move.').format(self.name))
+
+        # The path is built from the sanitized settings name, never from user input
+        # nosemgrep: frappe-semgrep-rules.rules.security.frappe-security-file-traversal
+        with open(self.private_key_path) as key_file:
+            set_encrypted_password(self.doctype, self.name, key_file.read(), 'private_key')
+        self.db_set('is_moving_sites', 1, update_modified=False)
+        logger.info(f'Prepared {self.name} for a site move')
+
+    def finish_site_move(self) -> None:
+        """
+        Recreates the key and certificate files that a site backup doesn't include, then removes the key from the
+        database. A key that doesn't match the certificates is left in the database and nothing is written. Existing
+        files are never overwritten.
+        """
+        self._check_site_move_supported()
+        if not self.is_moving_sites:
+            fthrow(
+                _('No site move is in progress for {0}. Run Prepare for Site Move on the old site first.').format(
+                    self.name
+                )
+            )
+
+        certificates = {
+            path: _certificate_pem(token)
+            for path, token in (
+                (self.compliance_cert_path, self.security_token),
+                (self.cert_path, self.production_security_token),
+            )
+            if token
+        }
+        key = self.get_password('private_key')
+        try:
+            key_id = _public_key_der(_load_private_key(key))
+        except ValueError:
+            fthrow(_('The stored private key of {0} is not valid. It was left in the database.').format(self.name))
+        for path, pem in certificates.items():
+            if _public_key_der(load_pem_x509_certificate(pem)) != key_id:
+                fthrow(
+                    _(
+                        'The stored private key of {0} does not match the certificate {1}. It was left in the database.'
+                    ).format(self.name, os.path.basename(path))
+                )
+
+        for path, content in {self.private_key_path: key.encode(), **certificates}.items():
+            if not ksa_compliance.zatca_files.write_private_file(path, content):
+                logger.info(f'Keeping existing file {path}')
+
+        changes: dict[str, int | str] = {'is_moving_sites': 0}
+        if self.cli_setup == 'Automatic':
+            # Automatic setup saves absolute paths, which are stale on another bench
+            for fieldname in ('zatca_cli_path', 'java_home'):
+                if path := self.get(fieldname):
+                    changes[fieldname] = rebase_zatca_tool_path(path)
+        self.db_set(changes, update_modified=False)
+        remove_encrypted_password(self.doctype, self.name, 'private_key')
+        logger.info(f'Finished the site move of {self.name}')
+
+    def _check_site_move_supported(self) -> None:
+        if self.is_sandbox_server:
+            fthrow(_('{0} uses the Sandbox server, which has no private key of its own to move.').format(self.name))
+        if not self.security_token:
+            fthrow(_('{0} has not been onboarded, so there is nothing to move.').format(self.name))
 
     @property
     def is_sandbox_server(self) -> bool:
@@ -511,3 +592,47 @@ def revoke_business_settings(settings_id: str, company: str):
     frappe.db.set_value('ZATCA Business Settings', settings_id, 'status', 'Revoked')
 
     frappe.msgprint(ft('CSID and Business Settings is now revoked.'), ft('Successfully Revoked'))
+
+
+def _certificate_pem(security_token: str) -> bytes:
+    """Builds the PEM certificate from the (base64 encoded) security token ZATCA returned"""
+    return b'-----BEGIN CERTIFICATE-----\n' + base64.b64decode(security_token) + b'\n-----END CERTIFICATE-----'
+
+
+def _load_private_key(key: str):
+    """Loads a private key. The ZATCA CLI writes it as bare base64 DER, without the PEM header lines"""
+    return load_der_private_key(base64.b64decode(key), None)
+
+
+def _public_key_der(key_or_certificate) -> bytes:
+    """Returns the public key of a private key or certificate, so that the two can be compared"""
+    return key_or_certificate.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+
+
+@frappe.whitelist(methods=['POST'])
+def set_site_move(names: str, start: bool) -> None:
+    """Prepares ([start] is true) or finishes moving the named ZATCA Business Settings to another bench"""
+    frappe.only_for('System Manager')
+
+    settings_names = frappe.parse_json(names)
+    if not settings_names:
+        fthrow(_('Select at least one ZATCA Business Settings.'))
+
+    for name in settings_names:
+        settings = cast(ZATCABusinessSettings, frappe.get_doc('ZATCA Business Settings', name))
+        if start:
+            settings.prepare_site_move()
+        else:
+            settings.finish_site_move()
+
+    # Shown only here: a failure part way through a batch rolls back the records before it
+    if start:
+        message = _(
+            'The private keys of {0} are now stored encrypted in the database. Back up the site and restore it on '
+            'the new bench with the same encryption_key, then run Finish Site Move there. Delete the backup '
+            'afterwards, because it contains the private keys.'
+        )
+        title = _('Ready for Site Move')
+    else:
+        message, title = _('The ZATCA files of {0} were restored.'), _('Site Move Finished')
+    frappe.msgprint(message.format(', '.join(settings_names)), title=title)
